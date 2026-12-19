@@ -235,7 +235,8 @@ export async function chatCompletions(
   }
   const stream = body.stream === true;
   const model = typeof body.model === "string" ? body.model : "";
-  const envelope = buildAntigravityEnvelope(body, projectId, credentials.email || credentials.projectId || connection.connectionId);
+  const envelope = buildEnvelopeOrExchange(body, projectId, credentials.email || credentials.projectId || connection.connectionId);
+  if ("status" in envelope) return envelope;
   const upstream = await postFirstOk(stream, envelope, credentials.accessToken, request.signal);
   if (!upstream.ok || !stream) {
     if (!upstream.ok) {
@@ -273,11 +274,12 @@ export async function responses(
   }
   const stream = converted.chat.stream === true;
   const model = typeof converted.chat.model === "string" ? converted.chat.model : "";
-  const envelope = buildAntigravityEnvelope(
+  const envelope = buildEnvelopeOrExchange(
     converted.chat,
     projectId,
     credentials.email || credentials.projectId || connection.connectionId,
   );
+  if ("status" in envelope) return envelope;
   const upstream = await postFirstOk(stream, envelope, credentials.accessToken, request.signal);
   if (!upstream.ok || !stream) {
     if (!upstream.ok) {
@@ -328,7 +330,11 @@ export async function listModels(
     }
     const payload = await response.json().catch(() => null) as unknown;
     const models = modelEntries(payload);
-    const listed = collapseAntigravityModels(models);
+    const listed: AntigravityListedModel[] = collapseAntigravityModels(models).map((model) =>
+      model.id === "gemini-helium"
+        ? { ...model, input_modalities: ["text", "image"] as const }
+        : model,
+    );
     if (models.length === 0) continue;
     if (!listed.some((model) => model.id === ANTIGRAVITY_IMAGE_MODEL)) {
       listed.push({
@@ -342,6 +348,9 @@ export async function listModels(
   }
   throw Object.assign(new Error(`Antigravity models request failed (${lastStatus || "unreachable"})`), { statusCode: 502 });
 }
+
+// Keep structural compatibility with published @viateai/sdk 1.0.1 while reporting input_modalities to newer gateways.
+type AntigravityListedModel = ModelList["data"][number] & { input_modalities?: readonly ("text" | "image")[] };
 
 const ANTIGRAVITY_IMAGE_MODEL = "gemini-3.1-flash-image";
 const IMAGE_ASPECT_RATIOS: Record<string, string> = {
@@ -472,6 +481,22 @@ function jsonError(status: number, message: string): HttpExchange {
     headers: { "content-type": "application/json" },
     body: new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } })).body,
   };
+}
+
+// Return 400 validation failures as HttpExchange so the gateway does not treat them as unhealthy connections (503).
+function buildEnvelopeOrExchange(
+  body: Record<string, unknown>,
+  projectId: string,
+  sessionKey: string,
+): ReturnType<typeof buildAntigravityEnvelope> | HttpExchange {
+  try {
+    return buildAntigravityEnvelope(body, projectId, sessionKey);
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "statusCode" in error && error.statusCode === 400) {
+      return jsonError(400, error instanceof Error ? error.message : "invalid request");
+    }
+    throw error;
+  }
 }
 
 function imageError(status: number, message: string): HttpExchange {

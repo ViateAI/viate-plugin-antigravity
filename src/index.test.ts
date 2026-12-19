@@ -489,20 +489,22 @@ describe("antigravity provider", () => {
       called = true;
       return new Response("nope", { status: 500 });
     };
-    await assert.rejects(
-      () => chatCompletions(
-        { body: { model: "gemini-4-argon", reasoning_effort: "xhigh", messages: [{ role: "user", content: "hi" }] }, headers: {} },
-        connection(),
-      ),
-      (error: unknown) => statusCode(error) === 400 && /xhigh/.test(message(error)),
+    const chat = await chatCompletions(
+      { body: { model: "gemini-4-argon", reasoning_effort: "xhigh", messages: [{ role: "user", content: "hi" }] }, headers: {} },
+      connection(),
     );
-    await assert.rejects(
-      () => responses(
-        { body: { model: "gemini-4-hydrogen-tiered", input: "hi", reasoning: { effort: "low" } }, headers: {} },
-        connection(),
-      ),
-      (error: unknown) => statusCode(error) === 400 && /low/.test(message(error)),
+    assert.equal(chat.status, 400);
+    const chatBody = JSON.parse(await new Response(chat.body).text()) as { error?: { message?: string; type?: string } };
+    assert.equal(chatBody.error?.type, "invalid_request_error");
+    assert.match(chatBody.error?.message ?? "", /xhigh/);
+    const resp = await responses(
+      { body: { model: "gemini-4-hydrogen-tiered", input: "hi", reasoning: { effort: "low" } }, headers: {} },
+      connection(),
     );
+    assert.equal(resp.status, 400);
+    const respBody = JSON.parse(await new Response(resp.body).text()) as { error?: { message?: string; type?: string } };
+    assert.equal(respBody.error?.type, "invalid_request_error");
+    assert.match(respBody.error?.message ?? "", /low/);
     assert.equal(called, false);
   });
 

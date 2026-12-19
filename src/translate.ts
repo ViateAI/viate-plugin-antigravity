@@ -722,6 +722,7 @@ export const ANTIGRAVITY_THINKING_TIERS: Record<string, readonly string[]> = {
   "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
   "gemini-4-hydrogen-tiered": ["high", "xhigh"],
   "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+  "gemini-helium": ["low", "medium", "high", "xhigh"],
 };
 
 type AntigravityFamily = { stem: string; effort?: string; fast: boolean };
