@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/ViateAI/viate-plugin-antigravity/compare/v1.0.0...v1.1.0) (2026-12-19)
+
+
+### Features
+
+* add gemini-helium thinking tiers and image input modalities ([26be89e](https://github.com/ViateAI/viate-plugin-antigravity/commit/26be89e4938cca03cc33420ea89bc51a29b38ad6))
+
 ## 1.0.0 (2026-11-27)
 
 
