@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import type { PluginLogFields, PluginLogger, SubscriptionInput } from "@viateai/sdk";
+import type { KeepaliveInput, PluginLogFields, PluginLogger, ProviderHandler, SubscriptionInput } from "@viateai/sdk";
 import { ANTIGRAVITY_CLIENT_ID } from "./creds.js";
 import {
   chatCompletions,
@@ -708,6 +708,214 @@ describe("antigravity responses", () => {
   });
 });
 
+describe("antigravity oauth grant", () => {
+  for (const [login, credentials] of [["fresh login", {}], ["repeat login", { refreshToken: "old-refresh" }]] as const) {
+    it(`requests consumer and existing Cloud Code scopes with offline consent on ${login}`, async () => {
+      const { authorizationUrl } = await startTestOAuth(registeredProvider(), credentials);
+      const params = new URL(authorizationUrl).searchParams;
+      const scopes = params.get("scope")?.split(" ") ?? [];
+      for (const scope of [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "openid",
+        "email",
+        "profile",
+        "offline_access",
+        "https://www.googleapis.com/auth/aicode",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/userinfo.profile",
+        "https://www.googleapis.com/auth/cclog",
+        "https://www.googleapis.com/auth/experimentsandconfigs",
+      ]) {
+        assert.ok(scopes.includes(scope), `missing requested scope: ${scope}`);
+      }
+      assert.equal(params.get("access_type"), "offline");
+      assert.equal(params.get("prompt"), "consent");
+    });
+  }
+
+  it("does not return a replacement SDK write when repeat login omits aicode", async () => {
+    const provider = registeredProvider();
+    const credentials = { accessToken: "old-access", refreshToken: "old-refresh", projectId: "project" };
+    const { session } = await startTestOAuth(provider, credentials);
+    globalThis.fetch = async (input) => tokenResponse(input, {
+      access_token: "new-access",
+      refresh_token: "new-refresh",
+      expires_in: 3600,
+      scope: "openid email profile https://www.googleapis.com/auth/cloud-platform",
+    });
+    await assert.rejects(
+      () => provider.exchangeOAuth({ connectionId: "c1", credentials, code: "test-code", session }),
+      /required permissions/,
+    );
+  });
+
+  const validScopes = ["openid", "email", "profile", "https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/aicode"];
+  const validGrant = { access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600, scope: validScopes.join(" ") };
+
+  for (const [missing, overrides, message] of [
+    ["access token", { access_token: undefined }, /did not include an access token/],
+    ["refresh token", { refresh_token: undefined }, /required permissions/],
+    ["scope", { scope: undefined }, /required permissions/],
+    ["all grants", { scope: "" }, /required permissions/],
+    ...validScopes.slice(0, 4).map((scope) => [scope, { scope: validScopes.filter((entry) => entry !== scope).join(" ") }, /required permissions/] as const),
+  ] as const) {
+    it(`rejects an incomplete exchange without ${missing} rather than reusing prior grants`, async () => {
+      const provider = registeredProvider();
+      const credentials = { accessToken: "old-access", refreshToken: "old-refresh", scopes: validScopes };
+      const { session } = await startTestOAuth(provider, credentials);
+      let discovered = false;
+      globalThis.fetch = async (input) => {
+        if (String(input) !== "https://oauth2.googleapis.com/token") discovered = true;
+        return tokenResponse(input, { ...validGrant, ...overrides });
+      };
+      await assert.rejects(() => provider.exchangeOAuth({ connectionId: "c1", credentials, code: "test-code", session }), message);
+      assert.equal(discovered, false);
+    });
+  }
+
+  for (const [form, granted] of [
+    ["short aliases", [...validScopes, "offline_access"]],
+    ["full aliases without offline_access echo", [
+      "https://www.googleapis.com/auth/cloud-platform",
+      "openid",
+      "https://www.googleapis.com/auth/userinfo.email",
+      "https://www.googleapis.com/auth/userinfo.profile",
+      "https://www.googleapis.com/auth/aicode",
+      "https://www.googleapis.com/auth/cclog",
+    ]],
+  ] as const) {
+    it(`writes only the actual normalized grant for ${form}`, async () => {
+      const provider = registeredProvider();
+      const credentials = { accessToken: "old-access", refreshToken: "old-refresh", scopes: ["https://www.googleapis.com/auth/experimentsandconfigs"] };
+      const { session } = await startTestOAuth(provider, credentials);
+      globalThis.fetch = async (input) => tokenResponse(input, {
+        ...validGrant,
+        scope: `  ${granted.join("  ")} ${granted[0]} `,
+      });
+      const written = await provider.exchangeOAuth({ connectionId: "c1", credentials, code: "test-code", session });
+      const saved = record(written.credentials);
+      assert.deepEqual(saved.scopes, granted);
+      assert.ok(saved.accessToken === validGrant.access_token, "expected the newly issued access token");
+      assert.ok(saved.refreshToken === validGrant.refresh_token, "expected the newly issued refresh token");
+      assert.equal(saved.projectId, "project");
+    });
+  }
+
+  it("sanitizes a malformed callback URL before opening the loopback listener", async () => {
+    const provider = registeredProvider();
+    await assert.rejects(
+      () => provider.startOAuth({ connectionId: "c1", credentials: {}, callbackUrl: "not-a-url?private=mock-sensitive" }),
+      (error: unknown) => error instanceof Error && error.message === "Antigravity OAuth callback URL is invalid"
+        && !("input" in error) && error.cause === undefined,
+    );
+  });
+
+  it("forwards a loopback authorization code and state to the admin callback", async () => {
+    const provider = registeredProvider();
+    const { authorizationUrl } = await startTestOAuth(provider, {});
+    const redirect = new URL(new URL(authorizationUrl).searchParams.get("redirect_uri") ?? "");
+    redirect.searchParams.set("code", "test-code");
+    redirect.searchParams.set("state", "test-state");
+    const response = await originalFetch(redirect, { redirect: "manual", signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 302);
+    const next = new URL(response.headers.get("location") ?? "");
+    assert.equal(next.pathname, "/api/admin/oauth/callback");
+    assert.ok(next.searchParams.get("code") === "test-code", "expected the original authorization code");
+    assert.ok(next.searchParams.get("state") === "test-state", "expected the original state");
+  });
+
+  it("forwards a loopback denial without OAuth provider error details", async () => {
+    const provider = registeredProvider();
+    const { authorizationUrl, session } = await startTestOAuth(provider, {});
+    const redirect = new URL(new URL(authorizationUrl).searchParams.get("redirect_uri") ?? "");
+    redirect.searchParams.set("error", "access_denied");
+    redirect.searchParams.set("error_description", "mock-sensitive");
+    const response = await originalFetch(redirect, { redirect: "manual", signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 302);
+    const next = new URL(response.headers.get("location") ?? "");
+    assert.equal(next.searchParams.has("error_description"), false);
+    assert.equal(next.searchParams.has("code"), false);
+    await assert.rejects(
+      () => provider.exchangeOAuth({ connectionId: "c1", credentials: {}, session }),
+      { message: "Antigravity OAuth callback is missing code or redirect" },
+    );
+  });
+
+  for (const [source, fetchToken, message, status] of [
+    ["upstream HTTP failure", async () => Response.json({ error: "mock-sensitive", error_description: "mock-sensitive" }, { status: 400 }),
+      "Antigravity token request failed (400)", "needs_reauth"],
+    ["transport failure", async () => { throw new Error("mock-sensitive"); }, "Antigravity token request failed", "failed"],
+  ] as const) {
+    it(`keeps ${source} details out of exchange failures and refresh logs`, async () => {
+      const provider = registeredProvider();
+      const credentials = expiredCredentials();
+      const { session } = await startTestOAuth(provider, credentials);
+      globalThis.fetch = fetchToken;
+      await assert.rejects(
+        () => provider.exchangeOAuth({ connectionId: "c1", credentials, code: "test-code", session }),
+        (error: unknown) => error instanceof Error && error.message === message && error.cause === undefined,
+      );
+      const logs: unknown[] = [];
+      const input = keepaliveInput(credentials);
+      input.log.warn = (fields: PluginLogFields | string, text?: string) => { logs.push({ fields, text }); };
+      assert.deepEqual(await provider.keepalive(input), { status, error: message });
+      assert.deepEqual(logs, [{ fields: { status, error: message }, text: "token refresh failed" }]);
+    });
+  }
+});
+
+describe("antigravity stored grants and quota", () => {
+  const aicode = "https://www.googleapis.com/auth/aicode";
+  const cloud = "https://www.googleapis.com/auth/cloud-platform";
+
+  it("does not write changed grants when refresh omits a usable access token", async () => {
+    const provider = registeredProvider();
+    const credentials = { ...expiredCredentials(), scopes: [cloud] };
+    globalThis.fetch = async () => Response.json({ scope: aicode, expires_in: 3600 });
+    assert.deepEqual(await provider.keepalive(keepaliveInput(credentials)), {
+      status: "failed",
+      error: "Antigravity token response did not include an access token",
+    });
+  });
+
+  for (const [description, stored, echoedScope, expected, expectsNotice] of [
+    ["keeps an unknown legacy grant unknown", {}, undefined, undefined, false],
+    ["retains a grant from a legacy scope string", { scope: `  openid\t${aicode}  openid  ` }, undefined, ["openid", aicode], false],
+    ["retains a known grant without aicode", { scopes: [` ${cloud} `, cloud] }, undefined, [cloud], true],
+    ["retains a known empty grant", { scopes: [] }, undefined, [], true],
+    ["learns scopes when an unknown grant is refreshed", {}, aicode, [aicode], false],
+    ["notices when refresh removes aicode", { scopes: [aicode] }, ` ${cloud} ${cloud} `, [cloud], true],
+    ["removes the notice when refresh grants aicode", { scopes: [cloud] }, aicode, [aicode], false],
+    ["replaces a known grant with a returned empty scope", { scopes: [aicode] }, "", [], true],
+    ["learns an explicitly empty grant on legacy refresh", {}, "   ", [], true],
+  ] as const) {
+    it(`${description} and preserves the live quota`, async () => {
+      const provider = registeredProvider();
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url === "https://oauth2.googleapis.com/token") {
+          return Response.json({ access_token: "refreshed", expires_in: 3600, scope: echoedScope });
+        }
+        if (url.endsWith(":retrieveUserQuota")) {
+          return Response.json({ buckets: [{ modelId: "gemini-3.8-flash-tiered", remainingFraction: 0.5 }] });
+        }
+        return new Response(null, { status: 404 });
+      };
+      const refreshed = await provider.keepalive(keepaliveInput({ ...expiredCredentials(), ...stored }));
+      assert.equal(refreshed.status, "ok");
+      const saved = record(refreshed.credentials);
+      assert.ok(saved.accessToken === "refreshed", "expected the refreshed access token");
+      assert.equal(Object.hasOwn(saved, "scopes"), expected !== undefined);
+      assert.deepEqual(saved.scopes, expected);
+      const quota = await provider.subscription(subscriptionInput(saved));
+      assert.equal(quota.status, "ok");
+      assert.equal(quota.usages?.find((usage) => usage.type === "gemini-3.8-flash-tiered")?.remaining, 50);
+      assert.equal(quota.usages?.find((usage) => usage.type === "aicode-reauth")?.label,
+        expectsNotice ? "Sign in again to grant https://www.googleapis.com/auth/aicode" : undefined);
+    });
+  }
+});
+
 describe("antigravity subscription", () => {
   it("registers a subscription handler", () => {
     let registered: { subscription?: unknown } | undefined;
@@ -956,6 +1164,42 @@ function record(value: unknown): Record<string, unknown> {
 
 function subscriptionInput(credentials: unknown, warnings: string[] = []): SubscriptionInput {
   return { connectionId: "c1", credentials, signal: AbortSignal.timeout(5_000), log: quietLog(warnings) };
+}
+
+type OAuthQuotaProvider = Required<Pick<ProviderHandler, "startOAuth" | "exchangeOAuth" | "keepalive" | "subscription">>;
+
+function registeredProvider(): OAuthQuotaProvider {
+  let registered: ProviderHandler | undefined;
+  plugin.register({ log: quietLog(), registerProvider: (provider) => { registered = provider; } });
+  const { startOAuth, exchangeOAuth, keepalive, subscription } = registered ?? {};
+  assert.ok(startOAuth && exchangeOAuth && keepalive && subscription, "registered OAuth and quota handlers are required");
+  return { startOAuth, exchangeOAuth, keepalive, subscription };
+}
+
+async function startTestOAuth(provider: OAuthQuotaProvider, credentials: unknown) {
+  const started = await provider.startOAuth({
+    connectionId: "c1",
+    credentials,
+    callbackUrl: "http://127.0.0.1:4317/api/admin/oauth/callback?state=test-state",
+  });
+  if (started.type !== "authorization_url") throw new Error("expected authorization URL response");
+  return started;
+}
+
+function tokenResponse(input: Parameters<typeof fetch>[0], payload: Record<string, unknown>): Response {
+  const url = String(input);
+  if (url === "https://oauth2.googleapis.com/token") return Response.json(payload);
+  if (url.startsWith("https://www.googleapis.com/oauth2/v1/userinfo")) return Response.json({ email: "test@example.com" });
+  if (url.includes("loadCodeAssist")) return Response.json({ cloudaicompanionProject: "project", currentTier: { id: "free-tier" } });
+  return new Response(null, { status: 404 });
+}
+
+function expiredCredentials() {
+  return { accessToken: "expired", refreshToken: "refresh", projectId: "project", expiresAt: "2000-01-01T00:00:00.000Z" };
+}
+
+function keepaliveInput(credentials: unknown): KeepaliveInput {
+  return { connectionId: "c1", credentials, reason: "timer", signal: AbortSignal.timeout(5_000), log: quietLog() };
 }
 
 function quietLog(warnings: string[] = []): PluginLogger {

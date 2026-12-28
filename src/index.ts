@@ -10,10 +10,19 @@ const HUB_VERSION = "2.29.0";
 const AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const USERINFO_URL = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
+const AICODE_SCOPE = "https://www.googleapis.com/auth/aicode";
+const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+const USERINFO_EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email";
+const USERINFO_PROFILE_SCOPE = "https://www.googleapis.com/auth/userinfo.profile";
 const SCOPES = [
-  "https://www.googleapis.com/auth/cloud-platform",
-  "https://www.googleapis.com/auth/userinfo.email",
-  "https://www.googleapis.com/auth/userinfo.profile",
+  CLOUD_PLATFORM_SCOPE,
+  "openid",
+  "email",
+  "profile",
+  "offline_access",
+  AICODE_SCOPE,
+  USERINFO_EMAIL_SCOPE,
+  USERINFO_PROFILE_SCOPE,
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
 ];
@@ -42,6 +51,7 @@ export type AntigravityCredentials = {
   email?: string;
   projectId?: string;
   tier?: string;
+  scopes?: string[];
 };
 
 type Loopback = { server: Server; timeout: NodeJS.Timeout };
@@ -76,6 +86,14 @@ export const plugin: ViatePlugin = {
 export default plugin;
 
 export function normalizeCredentials(input: unknown): CredentialsWrite {
+  return credentialWrite(readCredentials(input));
+}
+
+function credentialWrite(credentials: AntigravityCredentials): CredentialsWrite {
+  return { credentials, displayLabel: credentials.email ?? `Antigravity …${credentials.accessToken.slice(-6)}` };
+}
+
+function readCredentials(input: unknown): AntigravityCredentials {
   const record = asRecord(input);
   if (!record) throw new Error("credentials must be an object");
   const accessToken = firstString(record.accessToken, record.access_token, record.token);
@@ -85,21 +103,24 @@ export function normalizeCredentials(input: unknown): CredentialsWrite {
   const projectId = firstString(record.projectId, nestedProjectId(record));
   const tier = firstString(record.tier);
   const expiresAt = expiresAtValue(record);
-  const credentials: AntigravityCredentials = {
+  const scopes = Array.isArray(record.scopes) ? scopeList(record.scopes)
+    : typeof record.scope === "string" ? scopeList(record.scope) : undefined;
+  return {
     accessToken,
     ...(refreshToken ? { refreshToken } : {}),
     ...(expiresAt ? { expiresAt } : {}),
     ...(email ? { email } : {}),
     ...(projectId ? { projectId } : {}),
     ...(tier ? { tier } : {}),
+    ...(scopes !== undefined ? { scopes } : {}),
   };
-  return { credentials, displayLabel: email ?? `Antigravity …${accessToken.slice(-6)}` };
 }
 
 export async function startOAuth(ctx: OAuthStartContext): Promise<OAuthStartResult> {
-  const callback = new URL(ctx.callbackUrl);
+  const callback = URL.parse(ctx.callbackUrl);
+  if (!callback) throw new Error("Antigravity OAuth callback URL is invalid");
   const state = callback.searchParams.get("state") || crypto.randomUUID();
-  const redirectUri = await listenForLoopback(ctx.callbackUrl, state);
+  const redirectUri = await listenForLoopback(callback, state);
   const params = new URLSearchParams({
     client_id: ANTIGRAVITY_CLIENT_ID,
     response_type: "code",
@@ -128,20 +149,28 @@ export async function exchangeOAuth(input: OAuthExchangeInput): Promise<Credenti
     code,
     redirect_uri: redirectUri,
   });
-  const accessToken = firstString(token.access_token);
-  if (!accessToken) throw new Error("Antigravity token response did not include an access token");
+  const accessToken = requireAccessToken(token);
+  const refreshToken = firstString(token.refresh_token);
+  const scopes = typeof token.scope === "string" ? scopeList(token.scope) : undefined;
+  // Google can omit offline_access from scope; the refresh token proves offline access.
+  if (!refreshToken || !scopes || !hasRequiredScopes(scopes)) {
+    throw new Error("Antigravity authorization did not grant the required permissions");
+  }
   const discovered = await discoverAccount(accessToken).catch(() => ({
     email: undefined,
     projectId: undefined,
     tier: undefined,
   }));
-  return normalizeCredentials({
+  const { email, projectId, tier } = discovered;
+  const expiresAt = expiresAtValue({ expires_in: token.expires_in });
+  return credentialWrite({
     accessToken,
-    refreshToken: firstString(token.refresh_token),
-    expires_in: token.expires_in,
-    email: discovered.email,
-    projectId: discovered.projectId,
-    tier: discovered.tier,
+    refreshToken,
+    scopes,
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(email ? { email } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(tier ? { tier } : {}),
   });
 }
 
@@ -155,6 +184,7 @@ export async function keepalive(input: KeepaliveInput): Promise<KeepaliveResult>
     return { status: "needs_reauth", error };
   }
   let token: Record<string, unknown>;
+  let accessToken: string;
   try {
     token = await requestToken({
       grant_type: "refresh_token",
@@ -162,25 +192,27 @@ export async function keepalive(input: KeepaliveInput): Promise<KeepaliveResult>
       client_secret: ANTIGRAVITY_CLIENT_SECRET,
       refresh_token: credentials.refreshToken,
     }, input.signal);
+    accessToken = requireAccessToken(token);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const status = / \(400\)| \(401\)/.test(message) ? "needs_reauth" : "failed";
     input.log.warn({ status, error: message }, "token refresh failed");
     return { status, error: message };
   }
-  const normalized = normalizeCredentials({
-    accessToken: firstString(token.access_token) ?? credentials.accessToken,
+  const refreshed = readCredentials({
+    accessToken,
     refreshToken: firstString(token.refresh_token) ?? credentials.refreshToken,
     expires_in: token.expires_in,
     email: credentials.email,
     projectId: credentials.projectId,
     tier: credentials.tier,
+    // A returned scope string is authoritative, including an empty string.
+    scope: token.scope,
+    scopes: typeof token.scope === "string" ? undefined : credentials.scopes,
   });
-  const refreshed = readCredentials(normalized.credentials);
   return {
     status: "ok",
-    credentials: normalized.credentials,
-    displayLabel: normalized.displayLabel,
+    ...credentialWrite(refreshed),
     nextDueMs: millisecondsUntilRefresh(refreshed.expiresAt) || 50 * 60 * 1000,
   };
 }
@@ -215,10 +247,23 @@ export async function subscription(input: SubscriptionInput): Promise<Subscripti
     postJson(QUOTA_SUMMARY_URLS, body, credentials.accessToken, input.signal),
     postCatalog(body, credentials.accessToken, input.signal),
   ]);
+  const usages = antigravityUsages(quota.payload, summary.status === 200 ? summary.payload : null, catalog.status === 200 ? catalog.payload : null);
+  if (credentials.scopes !== undefined && !credentials.scopes.includes(AICODE_SCOPE)) {
+    usages.push({
+      type: "aicode-reauth",
+      label: `Sign in again to grant ${AICODE_SCOPE}`,
+      group: "Account",
+      unit: "requests",
+      used: null,
+      limit: null,
+      remaining: null,
+      reported: false,
+    });
+  }
   return {
     status: "ok",
     plan: antigravityPlan(credentials.tier),
-    usages: antigravityUsages(quota.payload, summary.status === 200 ? summary.payload : null, catalog.status === 200 ? catalog.payload : null),
+    usages,
     nextDueMs: SUBSCRIPTION_DUE_MS,
   };
 }
@@ -661,6 +706,7 @@ async function discoverAccount(
 async function requestToken(body: Record<string, string>, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const response = await fetch(TOKEN_URL, {
     method: "POST",
+    redirect: "error",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       accept: "application/json",
@@ -668,24 +714,35 @@ async function requestToken(body: Record<string, string>, signal?: AbortSignal):
     },
     body: new URLSearchParams(body),
     signal,
+  }).catch(() => {
+    throw new Error("Antigravity token request failed");
   });
-  const payload = asRecord(await response.json().catch(() => null)) ?? {};
   if (!response.ok) {
-    const detail = firstString(payload.error_description, payload.error);
-    throw new Error(`Antigravity token request failed (${response.status})${detail ? `: ${detail}` : ""}`);
+    void response.body?.cancel().catch(() => {});
+    throw new Error(`Antigravity token request failed (${response.status})`);
   }
-  return payload;
+  return asRecord(await response.json().catch(() => null)) ?? {};
 }
 
-async function listenForLoopback(callbackUrl: string, state: string): Promise<string> {
+function requireAccessToken(token: Record<string, unknown>): string {
+  const accessToken = firstString(token.access_token);
+  if (!accessToken) throw new Error("Antigravity token response did not include an access token");
+  return accessToken;
+}
+
+async function listenForLoopback(callback: URL, state: string): Promise<string> {
   await closeAntigravityLoopback();
   const server = createServer((req, res) => {
-    const requestUrl = new URL(req.url ?? "/", `http://${LOOPBACK_HOST}`);
+    const requestUrl = URL.parse(req.url ?? "/", `http://${LOOPBACK_HOST}`);
+    if (!requestUrl) {
+      res.writeHead(400).end();
+      return;
+    }
     if (requestUrl.pathname !== LOOPBACK_PATH) {
       res.writeHead(404).end();
       return;
     }
-    const next = new URL(callbackUrl);
+    const next = new URL(callback);
     const code = requestUrl.searchParams.get("code");
     const nextState = requestUrl.searchParams.get("state") ?? state;
     if (code) next.searchParams.set("code", code);
@@ -765,10 +822,6 @@ function modelEntries(payload: unknown): ModelList["data"] {
   return entries;
 }
 
-function readCredentials(input: unknown): AntigravityCredentials {
-  return normalizeCredentials(input).credentials as AntigravityCredentials;
-}
-
 function projectIdFrom(data: Record<string, unknown> | undefined): string | undefined {
   const project = data?.cloudaicompanionProject;
   if (typeof project === "string") return project.trim() || undefined;
@@ -816,4 +869,20 @@ function firstString(...values: unknown[]): string | undefined {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
+}
+
+function scopeList(value: string | readonly unknown[]): string[] {
+  const parts = typeof value === "string" ? value.split(/\s+/) : value;
+  const scopes: string[] = [];
+  for (const part of parts) {
+    const scope = firstString(part);
+    if (scope && !scopes.includes(scope)) scopes.push(scope);
+  }
+  return scopes;
+}
+
+function hasRequiredScopes(scopes: readonly string[]): boolean {
+  return scopes.includes("openid") && scopes.includes(CLOUD_PLATFORM_SCOPE) && scopes.includes(AICODE_SCOPE)
+    && (scopes.includes("email") || scopes.includes(USERINFO_EMAIL_SCOPE))
+    && (scopes.includes("profile") || scopes.includes(USERINFO_PROFILE_SCOPE));
 }
